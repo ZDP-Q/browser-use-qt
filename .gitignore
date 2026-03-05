@@ -1,0 +1,22 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# browser cache
+.cache/
+.browser_profile/
+.browser_profile_xhs/
+app_config.json
+
+# Logs
+logs/
+
+# output
+outputs/
