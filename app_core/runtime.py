@@ -19,8 +19,31 @@ os.environ.setdefault("BROWSER_USE_AX_TREE_TIMEOUT", "60")
 
 from browser_use import Agent, Browser, ChatGoogle, ChatOpenAI
 from browser_use.browser.profile import BrowserProfile as BuseProfile
+from browser_use.browser.session import BrowserSession
 
 from .models import BrowserProfile, LLMProfile, ensure_output_dir
+
+
+def _patch_browser_use_switch_tab_race() -> None:
+    current_handler = BrowserSession.on_SwitchTabEvent
+    if getattr(current_handler, "_facebookauto_switch_tab_patch", False):
+        return
+
+    async def on_SwitchTabEvent(self, event):
+        if not getattr(self, "agent_focus_target_id", None):
+            for _ in range(10):
+                await asyncio.sleep(0.05)
+                if getattr(self, "agent_focus_target_id", None):
+                    self.logger.debug("[FaceBookAuto] Agent focus recovered before SwitchTabEvent retry")
+                    break
+
+        return await current_handler(self, event)
+
+    on_SwitchTabEvent._facebookauto_switch_tab_patch = True
+    BrowserSession.on_SwitchTabEvent = on_SwitchTabEvent
+
+
+_patch_browser_use_switch_tab_race()
 
 
 @dataclass
@@ -47,6 +70,7 @@ class AgentRuntime(QThread):
         self._running_agents: dict[str, Agent] = {}
         self._pending_tasks: dict[str, asyncio.Task] = {} # Map session_id to task
         self._profile_locks: dict[tuple[str, bool], asyncio.Lock] = {}
+        self._browsers: dict[tuple[str, bool], Browser] = {}
 
     def run(self) -> None:
         try:
@@ -257,7 +281,8 @@ class AgentRuntime(QThread):
     def _create_step_callback(self, session_id: str):
         emitted_steps: set[int] = set()
         def _callback(_browser_state, model_output, step_number: int) -> None:
-            if step_number in emitted_steps: return
+            if step_number in emitted_steps:
+                return
             emitted_steps.add(step_number)
             next_goal = _safe_text(getattr(model_output, "next_goal", "executing"))
             self.log_signal.emit(session_id, f"INFO     [Agent] 📍 Step {step_number}: {next_goal}")
@@ -273,7 +298,8 @@ class AgentRuntime(QThread):
                     level = f"{record.levelname:<8}"
                     channel = _normalize_channel(record.name)
                     self.emit_fn(session_id, f"{level} [{channel}] {record.getMessage()}")
-                except Exception: pass
+                except Exception:
+                    pass
         handler = UILogHandler(self.log_signal.emit)
         handler.addFilter(_BrowserUseFilter())
         return handler
@@ -284,8 +310,10 @@ class AgentRuntime(QThread):
             if callable(stop_fn):
                 try:
                     res = stop_fn()
-                    if inspect.isawaitable(res): await res
-                except Exception: pass
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
             self._browsers.pop(key, None)
 
 
@@ -297,16 +325,21 @@ class _BrowserUseFilter(logging.Filter):
 
 def _normalize_channel(logger_name: str) -> str:
     lowered = (logger_name or "").lower()
-    if "agent" in lowered: return "Agent"
-    if "tool" in lowered: return "Tools"
-    if "browser" in lowered or "cdp" in lowered: return "Browser"
+    if "agent" in lowered:
+        return "Agent"
+    if "tool" in lowered:
+        return "Tools"
+    if "browser" in lowered or "cdp" in lowered:
+        return "Browser"
     return "Runtime"
 
 def _read_final_result(history: object) -> str:
     method = getattr(history, "final_result", None)
     if callable(method):
-        try: return str(method() or "")
-        except Exception: return ""
+        try:
+            return str(method() or "")
+        except Exception:
+            return ""
     return str(getattr(history, "final_result", ""))
 
 def _safe_text(value: object) -> str:
