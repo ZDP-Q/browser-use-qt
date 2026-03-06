@@ -11,8 +11,8 @@ wheels/
 
 # browser cache
 .cache/
-.browser_profile/
-.browser_profile_xhs/
+.ruff_cache/
+.browser_profile*/
 app_config.json
 
 # Logs

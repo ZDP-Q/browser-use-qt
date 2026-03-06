@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import Qt, Signal, QEvent, QSize
+from PySide6.QtGui import QCloseEvent, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -12,14 +15,19 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QTextEdit,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -27,675 +35,585 @@ from PySide6.QtWidgets import (
 from .config_store import save_config
 from .models import AppConfig, BrowserProfile, LLMProfile, SessionData
 from .runtime import AgentRuntime, TaskRequest
-from .style import APP_STYLE
+from .style import get_app_style
 
+
+class NoWheelSpinBox(QSpinBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setButtonSymbols(QAbstractSpinBox.NoButtons)
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+class NoWheelDoubleSpinBox(QDoubleSpinBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setButtonSymbols(QAbstractSpinBox.NoButtons)
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+class NoWheelComboBox(QComboBox):
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+class SessionItemWidget(QWidget):
+    rename_requested = Signal(str, str)
+    delete_requested = Signal(str)
+
+    def __init__(self, session_id: str, title: str):
+        super().__init__()
+        self.session_id = session_id
+        self.setObjectName("SessionItemWidget")
+        self.setFixedHeight(44)
+        self._setup_ui(title)
+
+    def _setup_ui(self, title: str):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 0, 8, 0)
+        layout.setSpacing(10)
+        layout.setAlignment(Qt.AlignVCenter) # Force vertical centering for the whole layout
+
+        self.title_label = QLabel(title)
+        self.title_label.setObjectName("SessionTitle")
+        self.title_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        # Use minimum height to ensure it doesn't collapse
+        self.title_label.setMinimumHeight(30)
+        layout.addWidget(self.title_label, 1)
+
+        self.edit_field = QLineEdit(title)
+        self.edit_field.setObjectName("SessionEdit")
+        self.edit_field.setMinimumHeight(30)
+        self.edit_field.hide()
+        layout.addWidget(self.edit_field, 1)
+
+        self.actions_container = QWidget()
+        self.actions_container.setFixedWidth(64)
+        actions_layout = QHBoxLayout(self.actions_container)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(4)
+
+        self.btn_rename = QPushButton("✎")
+        self.btn_rename.setObjectName("SessionActionBtn")
+        self.btn_rename.setFixedSize(26, 26)
+        
+        self.btn_delete = QPushButton("🗑")
+        self.btn_delete.setObjectName("SessionActionBtn")
+        self.btn_delete.setFixedSize(26, 26)
+
+        actions_layout.addWidget(self.btn_rename)
+        actions_layout.addWidget(self.btn_delete)
+        layout.addWidget(self.actions_container)
+
+        self.btn_rename.clicked.connect(self.start_rename)
+        self.btn_delete.clicked.connect(lambda: self.delete_requested.emit(self.session_id))
+        self.edit_field.returnPressed.connect(self.finish_rename)
+        self.edit_field.installEventFilter(self)
+
+    def start_rename(self):
+        self.title_label.hide()
+        self.actions_container.hide()
+        self.edit_field.show()
+        self.edit_field.setFocus()
+        self.edit_field.selectAll()
+
+    def finish_rename(self):
+        new_name = self.edit_field.text().strip()
+        if new_name:
+            self.title_label.setText(new_name)
+            self.rename_requested.emit(self.session_id, new_name)
+        self.edit_field.hide()
+        self.title_label.show()
+        self.actions_container.show()
+
+    def eventFilter(self, obj, event):
+        if obj == self.edit_field and event.type() == QEvent.FocusOut:
+            self.finish_rename()
+        return super().eventFilter(obj, event)
+
+class ChatPage(QWidget):
+    task_submitted = Signal(str, str, str, str)
+    task_stopped = Signal(str)
+
+    def __init__(self, session_data: SessionData, config: AppConfig):
+        super().__init__()
+        self.session_data = session_data
+        self.config = config
+        self.is_busy = False
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(15)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        title_row = QHBoxLayout()
+        self.title_label = QLabel(self.session_data.title)
+        self.title_label.setObjectName("PageTitle")
+        title_row.addWidget(self.title_label)
+        title_row.addStretch()
+        layout.addLayout(title_row)
+
+        runtime_row = QHBoxLayout()
+        self.llm_picker = NoWheelComboBox()
+        self.browser_picker = NoWheelComboBox()
+        runtime_row.addWidget(QLabel("模型"))
+        runtime_row.addWidget(self.llm_picker, 1)
+        runtime_row.addWidget(QLabel("浏览器"))
+        runtime_row.addWidget(self.browser_picker, 1)
+        layout.addLayout(runtime_row)
+
+        self.chat_log = QPlainTextEdit()
+        self.chat_log.setReadOnly(True)
+        self.chat_log.setPlaceholderText("执行摘要与实时日志...")
+        layout.addWidget(self.chat_log, 1)
+
+        self.task_input = QPlainTextEdit()
+        self.task_input.setFixedHeight(100)
+        self.task_input.setPlaceholderText("输入任务指令...")
+        layout.addWidget(self.task_input)
+
+        btn_row = QHBoxLayout()
+        self.send_btn = QPushButton("发送任务")
+        self.stop_btn = QPushButton("停止")
+        self.stop_btn.setEnabled(False)
+        self.clear_btn = QPushButton("清空日志")
+        btn_row.addWidget(self.send_btn, 2)
+        btn_row.addWidget(self.stop_btn, 1)
+        btn_row.addWidget(self.clear_btn, 1)
+        layout.addLayout(btn_row)
+
+        self.status_label = QLabel("状态：空闲")
+        self.status_label.setObjectName("StatusIdle")
+        layout.addWidget(self.status_label)
+
+        self.send_btn.clicked.connect(self._on_send)
+        self.stop_btn.clicked.connect(self._on_stop)
+        self.clear_btn.clicked.connect(self._on_clear)
+        self.llm_picker.currentIndexChanged.connect(self._update_session_config)
+        self.browser_picker.currentIndexChanged.connect(self._update_session_config)
+
+        self.refresh_profiles()
+        self._reload_logs()
+
+    def refresh_profiles(self):
+        self.llm_picker.clear()
+        for p in self.config.llm_profiles:
+            self.llm_picker.addItem(f"{p.name} ({p.model})", p.profile_id)
+        self.browser_picker.clear()
+        for p in self.config.browser_profiles:
+            self.browser_picker.addItem(p.name, p.profile_id)
+        self._select_combo(self.llm_picker, self.session_data.llm_profile_id)
+        self._select_combo(self.browser_picker, self.session_data.browser_profile_id)
+
+    def _select_combo(self, combo: QComboBox, data: str):
+        for i in range(combo.count()):
+            if combo.itemData(i) == data:
+                combo.setCurrentIndex(i)
+                return
+
+    def _update_session_config(self):
+        self.session_data.llm_profile_id = self.llm_picker.currentData()
+        self.session_data.browser_profile_id = self.browser_picker.currentData()
+
+    def _on_send(self):
+        task = self.task_input.toPlainText().strip()
+        if not task: return
+        llm_id = self.llm_picker.currentData()
+        browser_id = self.browser_picker.currentData()
+        self.append_log(f"[你] {task}")
+        self.task_input.clear()
+        self.task_submitted.emit(self.session_id_from_data(), task, llm_id, browser_id)
+
+    def session_id_from_data(self): return self.session_data.session_id
+
+    def _on_stop(self): self.task_stopped.emit(self.session_id_from_data())
+
+    def _on_clear(self):
+        self.session_data.chat_logs.clear()
+        self.session_data.agent_logs.clear()
+        self.chat_log.clear()
+
+    def _reload_logs(self):
+        self.chat_log.setPlainText("\n".join(self.session_data.chat_logs + self.session_data.agent_logs))
+
+    def set_busy(self, busy: bool):
+        self.is_busy = busy
+        self.send_btn.setEnabled(not busy)
+        self.stop_btn.setEnabled(busy)
+        self.status_label.setText(f"状态：{'执行中' if busy else '空闲'}")
+        self.status_label.setObjectName("StatusBusy" if busy else "StatusIdle")
+        self.status_label.style().unpolish(self.status_label)
+        self.status_label.style().polish(self.status_label)
+
+    def append_log(self, text: str):
+        self.session_data.chat_logs.append(text)
+        self.chat_log.appendPlainText(text)
+
+    def append_agent_log(self, text: str):
+        formatted = f"  > {text}"
+        self.session_data.agent_logs.append(formatted)
+        self.chat_log.appendPlainText(formatted)
 
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig):
         super().__init__()
-        self.setWindowTitle("Browser Agent Studio")
-        self.resize(1300, 820)
-        self.setStyleSheet(APP_STYLE)
-
+        self.setWindowTitle("Task Forge - AI Studio")
+        self.resize(1400, 900)
         self.config = config.ensure_valid()
+        self.setStyleSheet(get_app_style(self.config.theme))
+
         self.runtime = AgentRuntime()
         self.runtime.log_signal.connect(self.on_runtime_log)
-        self.runtime.error_signal.connect(self.on_worker_error)
-        self.runtime.result_signal.connect(self.on_worker_result)
+        self.runtime.result_signal.connect(self.on_runtime_result)
+        self.runtime.error_signal.connect(self.on_runtime_error)
         self.runtime.start()
-        self.is_busy = False
 
-        self.sessions: dict[str, SessionData] = {}
-        self.current_session_id = ""
+        self.chat_pages: dict[str, ChatPage] = {}
+        self._setup_ui()
+        self._create_initial_session()
 
+    def _setup_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
         main_layout = QHBoxLayout(root)
         main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(250)
+        sidebar.setFixedWidth(280)
         sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(18, 22, 18, 18)
+        sidebar_layout.setContentsMargins(15, 25, 15, 15)
         sidebar_layout.setSpacing(10)
 
-        brand_title = QLabel("Task Forge")
-        brand_title.setObjectName("BrandTitle")
-        brand_sub = QLabel("会话化浏览器自动化工作台")
-        brand_sub.setObjectName("BrandSub")
+        brand = QLabel("Task Forge")
+        brand.setObjectName("BrandTitle")
+        sidebar_layout.addWidget(brand)
 
-        self.nav_chat_btn = QPushButton("任务面板")
-        self.nav_chat_btn.setObjectName("NavButton")
-        self.nav_chat_btn.setCheckable(True)
-        self.nav_chat_btn.setChecked(True)
+        self.new_chat_btn = QPushButton("+ 新建会话")
+        self.new_chat_btn.setObjectName("NavButton")
+        sidebar_layout.addWidget(self.new_chat_btn)
 
-        self.nav_settings_btn = QPushButton("配置中心")
-        self.nav_settings_btn.setObjectName("NavButton")
-        self.nav_settings_btn.setCheckable(True)
+        self.session_list = QListWidget()
+        self.session_list.setObjectName("SessionList")
+        self.session_list.setFrameShape(QFrame.NoFrame)
+        self.session_list.setSpacing(4)
+        sidebar_layout.addWidget(self.session_list)
 
-        sidebar_layout.addWidget(brand_title)
-        sidebar_layout.addWidget(brand_sub)
-        sidebar_layout.addSpacing(20)
-        sidebar_layout.addWidget(self.nav_chat_btn)
-        sidebar_layout.addWidget(self.nav_settings_btn)
         sidebar_layout.addStretch()
+        self.settings_nav_btn = QPushButton("⚙️ 系统设置")
+        self.settings_nav_btn.setObjectName("NavButton")
+        sidebar_layout.addWidget(self.settings_nav_btn)
+
+        self.theme_btn = QPushButton()
+        self.theme_btn.setObjectName("ThemeBtn")
+        self._update_theme_btn_text()
+        sidebar_layout.addWidget(self.theme_btn)
 
         content_panel = QFrame()
         content_panel.setObjectName("ContentPanel")
-        content_layout = QVBoxLayout(content_panel)
-        content_layout.setContentsMargins(22, 22, 22, 22)
+        self.content_layout = QVBoxLayout(content_panel)
+        self.content_layout.setContentsMargins(30, 30, 30, 30)
 
         self.stack = QStackedWidget()
-        content_layout.addWidget(self.stack)
+        self.content_layout.addWidget(self.stack)
 
-        self._build_chat_page()
         self._build_settings_page()
-
-        self.stack.addWidget(self.chat_page)
         self.stack.addWidget(self.settings_page)
 
         main_layout.addWidget(sidebar)
         main_layout.addWidget(content_panel, 1)
 
-        self.nav_chat_btn.clicked.connect(self.show_chat_page)
-        self.nav_settings_btn.clicked.connect(self.show_settings_page)
-        self.new_session_btn.clicked.connect(self.create_new_session)
-        self.session_combo.currentIndexChanged.connect(self.on_session_changed)
-        self.agent_log_box.toggled.connect(self.on_agent_log_toggled)
-        self.send_btn.clicked.connect(self.on_send_task)
-        self.stop_btn.clicked.connect(self.on_stop_task)
-        self.clear_btn.clicked.connect(self.on_clear_session_logs)
+        self.new_chat_btn.clicked.connect(self._create_new_session_ui)
+        self.session_list.currentRowChanged.connect(self._on_session_selection_changed)
+        self.session_list.itemClicked.connect(self._on_session_item_clicked) # Added
+        self.settings_nav_btn.clicked.connect(self.show_settings_page)
+        self.theme_btn.clicked.connect(self.toggle_theme)
 
-        self.llm_picker.currentIndexChanged.connect(self.on_llm_picker_changed)
-        self.browser_picker.currentIndexChanged.connect(self.on_browser_picker_changed)
+    def _create_initial_session(self):
+        if not self.chat_pages:
+            self._create_new_session_ui()
 
-        self.save_limits_btn.clicked.connect(self.on_save_limits)
-        self.new_llm_btn.clicked.connect(self.on_new_llm_profile)
-        self.save_llm_btn.clicked.connect(self.on_save_llm_profile)
-        self.delete_llm_btn.clicked.connect(self.on_delete_llm_profile)
-        self.new_browser_btn.clicked.connect(self.on_new_browser_profile)
-        self.save_browser_btn.clicked.connect(self.on_save_browser_profile)
-        self.delete_browser_btn.clicked.connect(self.on_delete_browser_profile)
+    def _create_new_session_ui(self):
+        session_id = str(uuid.uuid4())[:8]
+        data = SessionData(
+            session_id=session_id,
+            title=f"新会话 {len(self.chat_pages) + 1}",
+            llm_profile_id=self.config.llm_profiles[0].profile_id,
+            browser_profile_id=self.config.browser_profiles[0].profile_id
+        )
+        page = ChatPage(data, self.config)
+        page.task_submitted.connect(self.on_task_submitted)
+        page.task_stopped.connect(self.on_task_stopped)
+        self.chat_pages[session_id] = page
+        self.stack.addWidget(page)
+        
+        item = QListWidgetItem()
+        item.setSizeHint(QSize(0, 44))
+        item.setData(Qt.UserRole, session_id)
+        
+        widget = SessionItemWidget(session_id, data.title)
+        widget.rename_requested.connect(self.on_session_renamed)
+        widget.delete_requested.connect(self.on_session_deleted)
+        
+        self.session_list.addItem(item)
+        self.session_list.setItemWidget(item, widget)
+        self.session_list.setCurrentItem(item)
 
-        self._refresh_profile_combos()
-        self.create_new_session()
-        self.append_log("[系统] 应用已启动。支持多模型切换、会话级浏览器配置与 Markdown 输出。")
+    def on_session_renamed(self, sid, new_name):
+        if sid in self.chat_pages:
+            self.chat_pages[sid].session_data.title = new_name
+            self.chat_pages[sid].title_label.setText(new_name)
 
-    def _build_chat_page(self) -> None:
-        self.chat_page = QWidget()
-        chat_layout = QVBoxLayout(self.chat_page)
-        chat_layout.setSpacing(10)
+    def on_session_deleted(self, sid):
+        if self.session_list.count() <= 1:
+            QMessageBox.information(self, "提示", "至少保留一个会话")
+            return
+        res = QMessageBox.question(self, "确认删除", "确定要删除此会话吗？")
+        if res == QMessageBox.Yes:
+            page = self.chat_pages.pop(sid)
+            self.stack.removeWidget(page)
+            for i in range(self.session_list.count()):
+                item = self.session_list.item(i)
+                if item.data(Qt.UserRole) == sid:
+                    self.session_list.takeItem(i)
+                    break
+            page.deleteLater()
 
-        title = QLabel("任务面板")
-        title.setObjectName("PageTitle")
-        desc = QLabel("每个会话绑定自己的模型与浏览器配置，可复用历史浏览器，也可新建新的浏览器目录。")
-        desc.setObjectName("Muted")
+    def _on_session_selection_changed(self, row: int):
+        if row < 0: return
+        item = self.session_list.item(row)
+        self._switch_to_session(item)
 
-        session_row = QHBoxLayout()
-        self.session_combo = QComboBox()
-        self.new_session_btn = QPushButton("新建会话")
-        session_row.addWidget(QLabel("会话"))
-        session_row.addWidget(self.session_combo, 1)
-        session_row.addWidget(self.new_session_btn)
+    def _on_session_item_clicked(self, item: QListWidgetItem):
+        self._switch_to_session(item)
 
-        runtime_row = QHBoxLayout()
-        self.llm_picker = QComboBox()
-        self.browser_picker = QComboBox()
-        runtime_row.addWidget(QLabel("当前模型"))
-        runtime_row.addWidget(self.llm_picker, 1)
-        runtime_row.addWidget(QLabel("浏览器配置"))
-        runtime_row.addWidget(self.browser_picker, 1)
+    def _switch_to_session(self, item: QListWidgetItem):
+        session_id = item.data(Qt.UserRole)
+        page = self.chat_pages.get(session_id)
+        if page:
+            self.stack.setCurrentWidget(page)
+            # Ensure the session list visually reflects selection
+            self.session_list.setCurrentItem(item)
 
-        markdown_row = QHBoxLayout()
-        self.markdown_output_edit = QLineEdit("outputs/latest_result.md")
-        markdown_row.addWidget(QLabel("Markdown 输出"))
-        markdown_row.addWidget(self.markdown_output_edit, 1)
+    def on_task_submitted(self, sid, task, llm_id, browser_id):
+        llm = self.config.get_llm_profile(llm_id)
+        browser = self.config.get_browser_profile(browser_id)
+        req = TaskRequest(sid, task, llm, browser, self.config.max_steps, self.config.max_actions_per_step, self.config.max_failures)
+        self.chat_pages[sid].set_busy(True)
+        self.runtime.submit_task(req)
 
-        self.chat_log = QTextEdit()
-        self.chat_log.setReadOnly(True)
-        self.chat_log.setPlaceholderText("这里显示聊天与执行摘要")
+    def on_task_stopped(self, sid):
+        self.runtime.request_stop_task(sid)
 
-        self.task_input = QTextEdit()
-        self.task_input.setFixedHeight(140)
-        self.task_input.setPlaceholderText("输入任务，例如：打开 Facebook 页面，抓取最近 7 天视频数据并输出为 markdown")
+    def on_runtime_log(self, sid, text):
+        if sid in self.chat_pages:
+            page = self.chat_pages[sid]
+            # Store in internal data model
+            page.session_data.agent_logs.append(text)
+            
+            # Display logic: Only show Step and start/finish messages in the main UI log
+            # formatted as [系统] ...
+            if "Task started" in text or "Step" in text or "Task finished" in text:
+                page.append_log(f"[系统] {text}")
+            # If you want to keep other logs hidden or shown differently, 
+            # you can add them here. For now, we only show the requested 'Step' format.
 
-        button_row = QHBoxLayout()
-        self.send_btn = QPushButton("发送任务")
-        self.stop_btn = QPushButton("停止任务")
-        self.stop_btn.setEnabled(False)
-        self.clear_btn = QPushButton("清空会话")
-        button_row.addWidget(self.send_btn)
-        button_row.addWidget(self.stop_btn)
-        button_row.addWidget(self.clear_btn)
+    def on_runtime_result(self, sid, result):
+        if sid in self.chat_pages:
+            p = self.chat_pages[sid]
+            p.set_busy(False)
+            p.append_log(f"[系统] 任务完成。Token: {result.get('usage',{}).get('total_tokens',0)}")
 
-        self.agent_log_box = QGroupBox("Agent 实时日志")
-        self.agent_log_box.setCheckable(True)
-        self.agent_log_box.setChecked(True)
-        self.agent_log = QTextEdit()
-        self.agent_log.setReadOnly(True)
-        self.agent_log.setPlaceholderText("INFO [Agent] ...")
-        agent_layout = QVBoxLayout(self.agent_log_box)
-        agent_layout.addWidget(self.agent_log)
+    def on_runtime_error(self, sid, err):
+        if sid in self.chat_pages:
+            self.chat_pages[sid].set_busy(False)
+            self.chat_pages[sid].append_log(f"[错误] {err}")
 
-        self.status_label = QLabel("状态：空闲")
-        self.status_label.setObjectName("StatusIdle")
+    def show_settings_page(self):
+        self.stack.setCurrentWidget(self.settings_page)
+        # We don't clearSelection anymore to avoid logic gaps, 
+        # instead we just rely on visual stack switching.
 
-        chat_layout.addWidget(title)
-        chat_layout.addWidget(desc)
-        chat_layout.addLayout(session_row)
-        chat_layout.addLayout(runtime_row)
-        chat_layout.addLayout(markdown_row)
-        chat_layout.addWidget(self.chat_log, 2)
-        chat_layout.addWidget(self.task_input)
-        chat_layout.addLayout(button_row)
-        chat_layout.addWidget(self.agent_log_box, 2)
-        chat_layout.addWidget(self.status_label)
-
-    def _build_settings_page(self) -> None:
+    def _build_settings_page(self):
         self.settings_page = QWidget()
-        layout = QVBoxLayout(self.settings_page)
+        outer = QVBoxLayout(self.settings_page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(scroll)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 20, 0)
+        layout.setSpacing(20)
+        scroll.setWidget(content)
 
-        title = QLabel("配置中心")
+        title = QLabel("系统设置")
         title.setObjectName("PageTitle")
-        desc = QLabel("集中管理模型配置、浏览器配置以及全局执行参数")
-        desc.setObjectName("Muted")
+        layout.addWidget(title)
+        layout.addWidget(QLabel("管理全局模型、浏览器环境及运行参数"))
 
-        limits_group = QGroupBox("执行参数")
+        # Execution Params
+        limits_group = QGroupBox("运行参数")
         limits_form = QFormLayout(limits_group)
-        self.max_steps_spin = QSpinBox()
+        limits_form.setSpacing(15)
+        self.max_steps_spin = NoWheelSpinBox()
         self.max_steps_spin.setRange(1, 2000)
         self.max_steps_spin.setValue(self.config.max_steps)
-
-        self.max_actions_spin = QSpinBox()
+        self.max_actions_spin = NoWheelSpinBox()
         self.max_actions_spin.setRange(1, 20)
         self.max_actions_spin.setValue(self.config.max_actions_per_step)
-
-        self.max_failures_spin = QSpinBox()
-        self.max_failures_spin.setRange(1, 100)
+        self.max_failures_spin = NoWheelSpinBox()
+        self.max_failures_spin.setRange(1, 50)
         self.max_failures_spin.setValue(self.config.max_failures)
+        self.save_limits_btn = QPushButton("保存运行参数")
+        limits_form.addRow("最大步数 (Max Steps)", self.max_steps_spin)
+        limits_form.addRow("每步最大动作数", self.max_actions_spin)
+        limits_form.addRow("最大重试失败数", self.max_failures_spin)
+        limits_form.addRow("", self.save_limits_btn)
+        layout.addWidget(limits_group)
 
-        self.default_output_dir_edit = QLineEdit(self.config.default_markdown_output_dir)
-        self.save_limits_btn = QPushButton("保存执行参数")
-
-        limits_form.addRow("Max Steps", self.max_steps_spin)
-        limits_form.addRow("Max Actions / Step", self.max_actions_spin)
-        limits_form.addRow("Max Failures", self.max_failures_spin)
-        limits_form.addRow("默认 Markdown 输出目录", self.default_output_dir_edit)
-        limits_form.addRow(self.save_limits_btn)
-
-        llm_group = QGroupBox("模型配置")
+        # LLM Profiles
+        llm_group = QGroupBox("大模型配置 (LLM)")
         llm_form = QFormLayout(llm_group)
-        self.llm_config_combo = QComboBox()
+        llm_form.setSpacing(15)
+        self.llm_config_combo = NoWheelComboBox()
         self.llm_name_edit = QLineEdit()
         self.model_edit = QLineEdit()
         self.base_url_edit = QLineEdit()
         self.api_key_edit = QLineEdit()
-        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-
-        self.temperature_spin = QDoubleSpinBox()
+        self.api_key_edit.setEchoMode(QLineEdit.Password)
+        self.temperature_spin = NoWheelDoubleSpinBox()
         self.temperature_spin.setRange(0.0, 2.0)
-        self.temperature_spin.setSingleStep(0.1)
-
+        self.save_llm_btn = QPushButton("保存当前模型")
+        self.new_llm_btn = QPushButton("新建模型配置")
         llm_btn_row = QHBoxLayout()
-        self.new_llm_btn = QPushButton("新建模型")
-        self.save_llm_btn = QPushButton("保存模型")
-        self.delete_llm_btn = QPushButton("删除模型")
         llm_btn_row.addWidget(self.new_llm_btn)
         llm_btn_row.addWidget(self.save_llm_btn)
-        llm_btn_row.addWidget(self.delete_llm_btn)
+        llm_form.addRow("选择配置", self.llm_config_combo)
+        llm_form.addRow("显示名称", self.llm_name_edit)
+        llm_form.addRow("模型标识 (Model)", self.model_edit)
+        llm_form.addRow("接口地址 (Base URL)", self.base_url_edit)
+        llm_form.addRow("密钥 (API Key)", self.api_key_edit)
+        llm_form.addRow("温度 (Temperature)", self.temperature_spin)
+        llm_form.addRow("", llm_btn_row)
+        layout.addWidget(llm_group)
 
-        llm_form.addRow("模型配置", self.llm_config_combo)
-        llm_form.addRow("名称", self.llm_name_edit)
-        llm_form.addRow("Model", self.model_edit)
-        llm_form.addRow("Base URL", self.base_url_edit)
-        llm_form.addRow("API Key", self.api_key_edit)
-        llm_form.addRow("Temperature", self.temperature_spin)
-        llm_form.addRow(llm_btn_row)
-
-        browser_group = QGroupBox("浏览器配置")
-        browser_form = QFormLayout(browser_group)
-        self.browser_config_combo = QComboBox()
+        # Browser Profiles
+        br_group = QGroupBox("浏览器环境")
+        br_form = QFormLayout(br_group)
+        br_form.setSpacing(15)
+        self.browser_config_combo = NoWheelComboBox()
         self.browser_name_edit = QLineEdit()
         self.profile_dir_edit = QLineEdit()
-        self.headless_check = QCheckBox("Headless")
+        self.headless_check = QCheckBox("无头模式 (Headless)")
+        self.save_browser_btn = QPushButton("保存当前浏览器")
+        self.new_browser_btn = QPushButton("新建浏览器环境")
+        br_btn_row = QHBoxLayout()
+        br_btn_row.addWidget(self.new_browser_btn)
+        br_btn_row.addWidget(self.save_browser_btn)
+        br_form.addRow("选择环境", self.browser_config_combo)
+        br_form.addRow("环境名称", self.browser_name_edit)
+        br_form.addRow("数据目录 (Profile Dir)", self.profile_dir_edit)
+        br_form.addRow("运行选项", self.headless_check)
+        br_form.addRow("", br_btn_row)
+        layout.addWidget(br_group)
 
-        browser_btn_row = QHBoxLayout()
-        self.new_browser_btn = QPushButton("新建浏览器")
-        self.save_browser_btn = QPushButton("保存浏览器")
-        self.delete_browser_btn = QPushButton("删除浏览器")
-        browser_btn_row.addWidget(self.new_browser_btn)
-        browser_btn_row.addWidget(self.save_browser_btn)
-        browser_btn_row.addWidget(self.delete_browser_btn)
-
-        browser_form.addRow("浏览器配置", self.browser_config_combo)
-        browser_form.addRow("名称", self.browser_name_edit)
-        browser_form.addRow("Profile Dir", self.profile_dir_edit)
-        browser_form.addRow("运行模式", self.headless_check)
-        browser_form.addRow(browser_btn_row)
-
+        layout.addStretch()
+        self.save_limits_btn.clicked.connect(self.on_save_limits)
+        self.new_llm_btn.clicked.connect(self.on_new_llm_profile)
+        self.save_llm_btn.clicked.connect(self.on_save_llm_profile)
+        self.new_browser_btn.clicked.connect(self.on_new_browser_profile)
+        self.save_browser_btn.clicked.connect(self.on_save_browser_profile)
         self.llm_config_combo.currentIndexChanged.connect(self.on_llm_config_combo_changed)
         self.browser_config_combo.currentIndexChanged.connect(self.on_browser_config_combo_changed)
+        self._refresh_profile_combos()
 
-        layout.addWidget(title)
-        layout.addWidget(desc)
-        layout.addWidget(limits_group)
-        layout.addWidget(llm_group)
-        layout.addWidget(browser_group)
-        layout.addStretch()
-
-    def show_chat_page(self) -> None:
-        self.nav_chat_btn.setChecked(True)
-        self.nav_settings_btn.setChecked(False)
-        self.stack.setCurrentIndex(0)
-
-    def show_settings_page(self) -> None:
-        self.nav_chat_btn.setChecked(False)
-        self.nav_settings_btn.setChecked(True)
-        self.stack.setCurrentIndex(1)
-
-    def append_log(self, text: str) -> None:
-        if self.current_session_id in self.sessions:
-            self.sessions[self.current_session_id].chat_logs.append(text)
-        self.chat_log.append(text)
-
-    def append_agent_log(self, text: str) -> None:
-        if self.current_session_id in self.sessions:
-            self.sessions[self.current_session_id].agent_logs.append(text)
-        self.agent_log.append(text)
-
-    def create_new_session(self) -> None:
-        idx = len(self.sessions) + 1
-        session_id = f"session-{idx}"
-        llm_id = self.config.llm_profiles[0].profile_id
-        browser_id = self.config.browser_profiles[0].profile_id
-        data = SessionData(
-            session_id=session_id,
-            title=f"会话 {idx}",
-            llm_profile_id=llm_id,
-            browser_profile_id=browser_id,
-        )
-        self.sessions[session_id] = data
-        self.session_combo.addItem(data.title, session_id)
-        self.session_combo.setCurrentIndex(self.session_combo.count() - 1)
-        self.append_log(f"[系统] 已创建 {data.title}")
-
-    def on_session_changed(self, index: int) -> None:
-        if index < 0:
-            return
-        session_id = self.session_combo.itemData(index)
-        if not session_id or session_id not in self.sessions:
-            return
-
-        self.current_session_id = session_id
-        session = self.sessions[session_id]
-
-        self.chat_log.setPlainText("\n".join(session.chat_logs))
-        self.agent_log.setPlainText("\n".join(session.agent_logs))
-
-        self._select_combo_data(self.llm_picker, session.llm_profile_id)
-        self._select_combo_data(self.browser_picker, session.browser_profile_id)
-
-    def on_agent_log_toggled(self, checked: bool) -> None:
-        self.agent_log.setVisible(checked)
-
-    def set_busy(self, busy: bool) -> None:
-        self.is_busy = busy
-        self.send_btn.setEnabled(not busy)
-        self.stop_btn.setEnabled(busy)
-        self.save_limits_btn.setEnabled(not busy)
-        state = "执行中" if busy else "空闲"
-        self.status_label.setText(f"状态：{state}")
-        self.status_label.setObjectName("StatusBusy" if busy else "StatusIdle")
-        self.status_label.style().unpolish(self.status_label)
-        self.status_label.style().polish(self.status_label)
-
-    def on_send_task(self) -> None:
-        if self.is_busy:
-            QMessageBox.information(self, "提示", "当前有任务在执行，请稍候")
-            return
-
-        if not self.current_session_id:
-            QMessageBox.warning(self, "提示", "请先创建会话")
-            return
-
-        task = self.task_input.toPlainText().strip()
-        if not task:
-            QMessageBox.warning(self, "提示", "请输入任务指令")
-            return
-
-        session = self.sessions[self.current_session_id]
-        llm = self.config.get_llm_profile(session.llm_profile_id)
-        browser = self.config.get_browser_profile(session.browser_profile_id)
-
-        if not llm.api_key.strip():
-            QMessageBox.warning(self, "提示", "当前模型缺少 API Key，请在配置中心保存")
-            return
-
-        markdown_path = self.markdown_output_edit.text().strip()
-        if not markdown_path:
-            markdown_path = str(Path(self.config.default_markdown_output_dir) / "latest_result.md")
-
-        self.append_log(f"[你] {task}")
-        self.task_input.clear()
-        self.set_busy(True)
-
-        request = TaskRequest(
-            task=task,
-            llm_profile=llm,
-            browser_profile=browser,
-            max_steps=self.config.max_steps,
-            max_actions_per_step=self.config.max_actions_per_step,
-            max_failures=self.config.max_failures,
-            markdown_output_path=markdown_path,
-        )
-        self.runtime.submit_task(request)
-
-    def on_stop_task(self) -> None:
-        if not self.is_busy:
-            QMessageBox.information(self, "提示", "当前没有正在执行的任务")
-            return
-        self.append_log("[你] 请求停止当前任务")
-        self.runtime.request_stop_task()
-
-    def on_clear_session_logs(self) -> None:
-        if not self.current_session_id or self.current_session_id not in self.sessions:
-            return
-        session = self.sessions[self.current_session_id]
-        session.chat_logs.clear()
-        session.agent_logs.clear()
-        self.chat_log.clear()
-        self.agent_log.clear()
-
-    def on_runtime_log(self, text: str) -> None:
-        self.append_agent_log(text)
-        # Only mirror high-level runtime lines to chat panel
-        if "[Runtime]" in text or "Task finished" in text:
-            self.append_log(f"[系统] {text}")
-
-    def on_worker_error(self, err: str) -> None:
-        self.append_log(f"[系统] 任务异常：{err}")
-        self.set_busy(False)
-
-    def on_worker_result(self, result: dict) -> None:
-        usage = result.get("usage", {})
-        self.append_log(
-            "[系统] Token 统计: "
-            f"calls={usage.get('entry_count', 0)}, "
-            f"prompt={usage.get('prompt_tokens', 0)}, "
-            f"completion={usage.get('completion_tokens', 0)}, "
-            f"total={usage.get('total_tokens', 0)}"
-        )
-
-        if result.get("success"):
-            self.append_log("[系统] 任务执行成功")
-        else:
-            errors = result.get("errors", [])
-            if errors:
-                self.append_log(f"[系统] 任务失败，最近错误：{errors[-1]}")
-            else:
-                self.append_log("[系统] 任务未成功完成")
-
-        markdown_path = result.get("markdown_path", "")
-        if markdown_path:
-            self.append_log(f"[系统] 已写入 Markdown 结果：{markdown_path}")
-
-        self.set_busy(False)
-
-    def on_save_limits(self) -> None:
+    def on_save_limits(self):
         self.config.max_steps = self.max_steps_spin.value()
         self.config.max_actions_per_step = self.max_actions_spin.value()
         self.config.max_failures = self.max_failures_spin.value()
-        self.config.default_markdown_output_dir = self.default_output_dir_edit.text().strip() or "outputs"
         save_config(self.config)
-        self.append_log("[系统] 执行参数已保存")
+        QMessageBox.information(self, "提示", "参数已保存")
 
-    def on_llm_picker_changed(self, index: int) -> None:
-        if index < 0 or not self.current_session_id:
-            return
-        profile_id = self.llm_picker.itemData(index)
-        if not profile_id:
-            return
-        self.sessions[self.current_session_id].llm_profile_id = profile_id
+    def on_llm_config_combo_changed(self, idx):
+        if idx < 0: return
+        p = self.config.get_llm_profile(self.llm_config_combo.itemData(idx))
+        self.llm_name_edit.setText(p.name)
+        self.model_edit.setText(p.model)
+        self.base_url_edit.setText(p.base_url)
+        self.api_key_edit.setText(p.api_key)
+        self.temperature_spin.setValue(p.temperature)
 
-    def on_browser_picker_changed(self, index: int) -> None:
-        if index < 0 or not self.current_session_id:
-            return
-        profile_id = self.browser_picker.itemData(index)
-        if not profile_id:
-            return
-        self.sessions[self.current_session_id].browser_profile_id = profile_id
+    def on_browser_config_combo_changed(self, idx):
+        if idx < 0: return
+        p = self.config.get_browser_profile(self.browser_config_combo.itemData(idx))
+        self.browser_name_edit.setText(p.name)
+        self.profile_dir_edit.setText(p.profile_dir)
+        self.headless_check.setChecked(p.headless)
 
-    def on_llm_config_combo_changed(self, index: int) -> None:
-        if index < 0:
-            return
-        profile_id = self.llm_config_combo.itemData(index)
-        if not profile_id:
-            return
-        profile = self.config.get_llm_profile(profile_id)
-        self.llm_name_edit.setText(profile.name)
-        self.model_edit.setText(profile.model)
-        self.base_url_edit.setText(profile.base_url)
-        self.api_key_edit.setText(profile.api_key)
-        self.temperature_spin.setValue(profile.temperature)
-
-    def on_browser_config_combo_changed(self, index: int) -> None:
-        if index < 0:
-            return
-        profile_id = self.browser_config_combo.itemData(index)
-        if not profile_id:
-            return
-        profile = self.config.get_browser_profile(profile_id)
-        self.browser_name_edit.setText(profile.name)
-        self.profile_dir_edit.setText(profile.profile_dir)
-        self.headless_check.setChecked(profile.headless)
-
-    def on_new_llm_profile(self) -> None:
-        new_profile = LLMProfile(
-            profile_id=self.config.next_llm_profile_id(),
-            name=f"模型 {len(self.config.llm_profiles) + 1}",
-            model="qwen3.5-plus",
-            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-            api_key="",
-            temperature=0.0,
-        )
-        self.config.llm_profiles.append(new_profile)
+    def on_new_llm_profile(self):
+        p = LLMProfile(str(uuid.uuid4())[:8], "新模型", "gpt-4o", "", "", 0.0)
+        self.config.llm_profiles.append(p)
         self._refresh_profile_combos()
-        self._select_combo_data(self.llm_config_combo, new_profile.profile_id)
-        self.on_llm_config_combo_changed(self.llm_config_combo.currentIndex())
-        save_config(self.config)
-        self.append_log(f"[系统] 已新增模型配置：{new_profile.name}")
+        self.llm_config_combo.setCurrentIndex(self.llm_config_combo.count() - 1)
 
-    def on_save_llm_profile(self) -> None:
-        index = self.llm_config_combo.currentIndex()
-        if index < 0:
-            return
-        profile_id = self.llm_config_combo.itemData(index)
-        for i, profile in enumerate(self.config.llm_profiles):
-            if profile.profile_id == profile_id:
-                self.config.llm_profiles[i] = replace(
-                    profile,
-                    name=self.llm_name_edit.text().strip() or profile.name,
-                    model=self.model_edit.text().strip() or profile.model,
-                    base_url=self.base_url_edit.text().strip() or profile.base_url,
-                    api_key=self.api_key_edit.text().strip(),
-                    temperature=self.temperature_spin.value(),
-                )
+    def on_save_llm_profile(self):
+        idx = self.llm_config_combo.currentIndex()
+        if idx < 0: return
+        pid = self.llm_config_combo.itemData(idx)
+        for i, p in enumerate(self.config.llm_profiles):
+            if p.profile_id == pid:
+                self.config.llm_profiles[i] = replace(p, name=self.llm_name_edit.text(), model=self.model_edit.text(), base_url=self.base_url_edit.text(), api_key=self.api_key_edit.text(), temperature=self.temperature_spin.value())
                 break
         save_config(self.config)
         self._refresh_profile_combos()
-        self._select_combo_data(self.llm_picker, profile_id)
-        self._select_combo_data(self.llm_config_combo, profile_id)
-        self.append_log("[系统] 模型配置已保存")
+        self._refresh_all_pages()
 
-    def on_delete_llm_profile(self) -> None:
-        if len(self.config.llm_profiles) <= 1:
-            QMessageBox.warning(self, "提示", "至少保留 1 个模型配置，无法删除")
-            return
-
-        index = self.llm_config_combo.currentIndex()
-        if index < 0:
-            return
-
-        profile_id = self.llm_config_combo.itemData(index)
-        profile = self.config.get_llm_profile(profile_id)
-        in_use = sum(1 for session in self.sessions.values() if session.llm_profile_id == profile_id)
-
-        reply = QMessageBox.question(
-            self,
-            "确认删除",
-            f"确认删除模型配置『{profile.name}』吗？\n"
-            f"当前有 {in_use} 个会话正在使用该配置，删除后会自动切换到其他模型。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        self.config.llm_profiles = [item for item in self.config.llm_profiles if item.profile_id != profile_id]
-        fallback_id = self.config.llm_profiles[0].profile_id
-        self._rebind_sessions_llm(profile_id, fallback_id)
-        save_config(self.config)
-
+    def on_new_browser_profile(self):
+        p = BrowserProfile(str(uuid.uuid4())[:8], "新环境", f".browser_profile_{len(self.config.browser_profiles)}", False)
+        self.config.browser_profiles.append(p)
         self._refresh_profile_combos()
-        self._select_combo_data(self.llm_picker, fallback_id)
-        self._select_combo_data(self.llm_config_combo, fallback_id)
-        self.append_log(f"[系统] 已删除模型配置：{profile.name}")
+        self.browser_config_combo.setCurrentIndex(self.browser_config_combo.count() - 1)
 
-    def on_new_browser_profile(self) -> None:
-        new_profile = BrowserProfile(
-            profile_id=self.config.next_browser_profile_id(),
-            name=f"浏览器 {len(self.config.browser_profiles) + 1}",
-            profile_dir=f".browser_profile_{len(self.config.browser_profiles) + 1}",
-            headless=False,
-        )
-        self.config.browser_profiles.append(new_profile)
-        self._refresh_profile_combos()
-        self._select_combo_data(self.browser_config_combo, new_profile.profile_id)
-        self.on_browser_config_combo_changed(self.browser_config_combo.currentIndex())
-        save_config(self.config)
-        self.append_log(f"[系统] 已新增浏览器配置：{new_profile.name}")
-
-    def on_save_browser_profile(self) -> None:
-        index = self.browser_config_combo.currentIndex()
-        if index < 0:
-            return
-        profile_id = self.browser_config_combo.itemData(index)
-        for i, profile in enumerate(self.config.browser_profiles):
-            if profile.profile_id == profile_id:
-                profile_dir = self.profile_dir_edit.text().strip() or profile.profile_dir
-                self.config.browser_profiles[i] = replace(
-                    profile,
-                    name=self.browser_name_edit.text().strip() or profile.name,
-                    profile_dir=profile_dir,
-                    headless=self.headless_check.isChecked(),
-                )
+    def on_save_browser_profile(self):
+        idx = self.browser_config_combo.currentIndex()
+        if idx < 0: return
+        pid = self.browser_config_combo.itemData(idx)
+        for i, p in enumerate(self.config.browser_profiles):
+            if p.profile_id == pid:
+                self.config.browser_profiles[i] = replace(p, name=self.browser_name_edit.text(), profile_dir=self.profile_dir_edit.text(), headless=self.headless_check.isChecked())
                 break
         save_config(self.config)
         self._refresh_profile_combos()
-        self._select_combo_data(self.browser_picker, profile_id)
-        self._select_combo_data(self.browser_config_combo, profile_id)
-        self.append_log("[系统] 浏览器配置已保存")
+        self._refresh_all_pages()
 
-    def on_delete_browser_profile(self) -> None:
-        if len(self.config.browser_profiles) <= 1:
-            QMessageBox.warning(self, "提示", "至少保留 1 个浏览器配置，无法删除")
-            return
+    def _refresh_all_pages(self):
+        for p in self.chat_pages.values(): p.refresh_profiles()
 
-        index = self.browser_config_combo.currentIndex()
-        if index < 0:
-            return
-
-        profile_id = self.browser_config_combo.itemData(index)
-        profile = self.config.get_browser_profile(profile_id)
-        in_use = sum(1 for session in self.sessions.values() if session.browser_profile_id == profile_id)
-
-        reply = QMessageBox.question(
-            self,
-            "确认删除",
-            f"确认删除浏览器配置『{profile.name}』吗？\n"
-            f"当前有 {in_use} 个会话正在使用该配置，删除后会自动切换到其他浏览器配置。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        self.config.browser_profiles = [
-            item for item in self.config.browser_profiles if item.profile_id != profile_id
-        ]
-        fallback_id = self.config.browser_profiles[0].profile_id
-        self._rebind_sessions_browser(profile_id, fallback_id)
-        save_config(self.config)
-
-        self._refresh_profile_combos()
-        self._select_combo_data(self.browser_picker, fallback_id)
-        self._select_combo_data(self.browser_config_combo, fallback_id)
-        self.append_log(f"[系统] 已删除浏览器配置：{profile.name}")
-
-    def _refresh_profile_combos(self) -> None:
-        current_llm_pick = self._current_combo_data(self.llm_picker)
-        current_llm_cfg = self._current_combo_data(self.llm_config_combo)
-        current_browser_pick = self._current_combo_data(self.browser_picker)
-        current_browser_cfg = self._current_combo_data(self.browser_config_combo)
-
-        self.llm_picker.clear()
+    def _refresh_profile_combos(self):
         self.llm_config_combo.clear()
-        for profile in self.config.llm_profiles:
-            label = f"{profile.name} ({profile.model})"
-            self.llm_picker.addItem(label, profile.profile_id)
-            self.llm_config_combo.addItem(label, profile.profile_id)
-
-        self.browser_picker.clear()
+        for p in self.config.llm_profiles: self.llm_config_combo.addItem(p.name, p.profile_id)
         self.browser_config_combo.clear()
-        for profile in self.config.browser_profiles:
-            mode = "Headless" if profile.headless else "Visible"
-            label = f"{profile.name} ({mode})"
-            self.browser_picker.addItem(label, profile.profile_id)
-            self.browser_config_combo.addItem(label, profile.profile_id)
+        for p in self.config.browser_profiles: self.browser_config_combo.addItem(p.name, p.profile_id)
 
-        self._select_combo_data(self.llm_picker, current_llm_pick or self.config.llm_profiles[0].profile_id)
-        self._select_combo_data(self.llm_config_combo, current_llm_cfg or self.config.llm_profiles[0].profile_id)
-        self._select_combo_data(
-            self.browser_picker,
-            current_browser_pick or self.config.browser_profiles[0].profile_id,
-        )
-        self._select_combo_data(
-            self.browser_config_combo,
-            current_browser_cfg or self.config.browser_profiles[0].profile_id,
-        )
+    def toggle_theme(self):
+        self.config.theme = "dark" if self.config.theme == "light" else "light"
+        save_config(self.config)
+        self.setStyleSheet(get_app_style(self.config.theme))
+        self._update_theme_btn_text()
 
-        self.on_llm_config_combo_changed(self.llm_config_combo.currentIndex())
-        self.on_browser_config_combo_changed(self.browser_config_combo.currentIndex())
-
-    @staticmethod
-    def _select_combo_data(combo: QComboBox, expected_data: str) -> None:
-        for idx in range(combo.count()):
-            if combo.itemData(idx) == expected_data:
-                combo.setCurrentIndex(idx)
-                return
-
-    @staticmethod
-    def _current_combo_data(combo: QComboBox) -> str:
-        idx = combo.currentIndex()
-        if idx < 0:
-            return ""
-        data = combo.itemData(idx)
-        return str(data) if data else ""
-
-    def _rebind_sessions_llm(self, deleted_id: str, fallback_id: str) -> None:
-        for session in self.sessions.values():
-            if session.llm_profile_id == deleted_id:
-                session.llm_profile_id = fallback_id
-
-    def _rebind_sessions_browser(self, deleted_id: str, fallback_id: str) -> None:
-        for session in self.sessions.values():
-            if session.browser_profile_id == deleted_id:
-                session.browser_profile_id = fallback_id
+    def _update_theme_btn_text(self):
+        self.theme_btn.setText("🌙 深色模式" if self.config.theme == "light" else "☀️ 浅色模式")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        try:
-            self.runtime.shutdown()
-            self.runtime.wait(6000)
-        finally:
-            super().closeEvent(event)
+        # Signal the runtime to stop and close all browsers
+        self.runtime.shutdown()
+        # Wait for the thread to finish cleanup (max 5 seconds)
+        if not self.runtime.wait(5000):
+            # If still not finished, we can choose to ignore or terminate
+            # For stability, we just let it proceed but having wait() 
+            # usually solves the 'Destroyed while running' warning.
+            pass
+        super().closeEvent(event)

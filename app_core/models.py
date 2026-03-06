@@ -41,6 +41,7 @@ class AppConfig:
     max_actions_per_step: int = 3
     max_failures: int = 8
     default_markdown_output_dir: str = "outputs"
+    theme: str = "light"
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -50,6 +51,7 @@ class AppConfig:
             "max_actions_per_step": self.max_actions_per_step,
             "max_failures": self.max_failures,
             "default_markdown_output_dir": self.default_markdown_output_dir,
+            "theme": self.theme,
         }
 
     @staticmethod
@@ -73,6 +75,7 @@ class AppConfig:
                     headless=False,
                 )
             ],
+            theme="light",
         )
 
     def ensure_valid(self) -> "AppConfig":
