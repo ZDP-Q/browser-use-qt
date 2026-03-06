@@ -13,6 +13,7 @@ class LLMProfile:
     base_url: str
     api_key: str
     temperature: float = 0.0
+    provider: str = "openai"  # openai, google, etc.
 
 
 @dataclass
@@ -59,12 +60,13 @@ class AppConfig:
         return AppConfig(
             llm_profiles=[
                 LLMProfile(
-                    profile_id="llm-1",
+                    profile_id="default-llm",
                     name="默认模型",
                     model="qwen3.5-plus",
                     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
                     api_key="",
                     temperature=0.0,
+                    provider="openai",
                 )
             ],
             browser_profiles=[
@@ -124,11 +126,14 @@ def app_config_from_raw(raw: dict[str, Any]) -> AppConfig:
         return AppConfig.default().ensure_valid()
 
     if "llm_profiles" in raw or "browser_profiles" in raw:
-        llm_profiles = [
-            LLMProfile(**item)
-            for item in raw.get("llm_profiles", [])
-            if isinstance(item, dict)
-        ]
+        llm_profiles = []
+        for item in raw.get("llm_profiles", []):
+            if isinstance(item, dict):
+                # Ensure provider exists for migration
+                if "provider" not in item:
+                    item["provider"] = "openai"
+                llm_profiles.append(LLMProfile(**item))
+                
         browser_profiles = [
             BrowserProfile(**item)
             for item in raw.get("browser_profiles", [])
@@ -141,6 +146,7 @@ def app_config_from_raw(raw: dict[str, Any]) -> AppConfig:
             max_actions_per_step=int(raw.get("max_actions_per_step", 3)),
             max_failures=int(raw.get("max_failures", 8)),
             default_markdown_output_dir=str(raw.get("default_markdown_output_dir", "outputs")),
+            theme=str(raw.get("theme", "light")),
         )
         return config.ensure_valid()
 
@@ -161,6 +167,7 @@ def app_config_from_raw(raw: dict[str, Any]) -> AppConfig:
                 base_url=legacy_base_url,
                 api_key=legacy_api_key,
                 temperature=legacy_temperature,
+                provider="openai",
             )
         ],
         browser_profiles=[
@@ -175,6 +182,7 @@ def app_config_from_raw(raw: dict[str, Any]) -> AppConfig:
         max_actions_per_step=int(raw.get("max_actions_per_step", 3)),
         max_failures=int(raw.get("max_failures", 8)),
         default_markdown_output_dir="outputs",
+        theme="light",
     )
     return migrated.ensure_valid()
 

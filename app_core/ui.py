@@ -474,11 +474,14 @@ class MainWindow(QMainWindow):
         limits_form.addRow("", self.save_limits_btn)
         layout.addWidget(limits_group)
 
-        # LLM Profiles
         llm_group = QGroupBox("大模型配置 (LLM)")
         llm_form = QFormLayout(llm_group)
         llm_form.setSpacing(15)
         self.llm_config_combo = NoWheelComboBox()
+        self.provider_combo = NoWheelComboBox()
+        self.provider_combo.addItem("OpenAI (Compatible)", "openai")
+        self.provider_combo.addItem("Google Gemini", "google")
+        
         self.llm_name_edit = QLineEdit()
         self.model_edit = QLineEdit()
         self.base_url_edit = QLineEdit()
@@ -492,6 +495,7 @@ class MainWindow(QMainWindow):
         llm_btn_row.addWidget(self.new_llm_btn)
         llm_btn_row.addWidget(self.save_llm_btn)
         llm_form.addRow("选择配置", self.llm_config_combo)
+        llm_form.addRow("服务商 (Provider)", self.provider_combo)
         llm_form.addRow("显示名称", self.llm_name_edit)
         llm_form.addRow("模型标识 (Model)", self.model_edit)
         llm_form.addRow("接口地址 (Base URL)", self.base_url_edit)
@@ -527,8 +531,19 @@ class MainWindow(QMainWindow):
         self.new_browser_btn.clicked.connect(self.on_new_browser_profile)
         self.save_browser_btn.clicked.connect(self.on_save_browser_profile)
         self.llm_config_combo.currentIndexChanged.connect(self.on_llm_config_combo_changed)
+        self.provider_combo.currentIndexChanged.connect(self.on_provider_changed)
         self.browser_config_combo.currentIndexChanged.connect(self.on_browser_config_combo_changed)
         self._refresh_profile_combos()
+
+    def on_provider_changed(self, idx):
+        provider = self.provider_combo.currentData()
+        is_google = provider == "google"
+        self.base_url_edit.setEnabled(not is_google)
+        if is_google:
+            self.base_url_edit.setPlaceholderText("Google Gemini 使用官方默认接口，无需填写")
+            self.base_url_edit.clear()
+        else:
+            self.base_url_edit.setPlaceholderText("https://api.openai.com/v1")
 
     def on_save_limits(self):
         self.config.max_steps = self.max_steps_spin.value()
@@ -545,6 +560,20 @@ class MainWindow(QMainWindow):
         self.base_url_edit.setText(p.base_url)
         self.api_key_edit.setText(p.api_key)
         self.temperature_spin.setValue(p.temperature)
+        
+        # Select provider in combo
+        for i in range(self.provider_combo.count()):
+            if self.provider_combo.itemData(i) == p.provider:
+                self.provider_combo.setCurrentIndex(i)
+                break
+        
+        # Extensible UI: Hide/Show Base URL based on provider
+        is_google = p.provider == "google"
+        self.base_url_edit.setEnabled(not is_google)
+        if is_google:
+            self.base_url_edit.setPlaceholderText("Gemini 不需要 Base URL")
+        else:
+            self.base_url_edit.setPlaceholderText("https://api.openai.com/v1")
 
     def on_browser_config_combo_changed(self, idx):
         if idx < 0: return
@@ -554,7 +583,7 @@ class MainWindow(QMainWindow):
         self.headless_check.setChecked(p.headless)
 
     def on_new_llm_profile(self):
-        p = LLMProfile(str(uuid.uuid4())[:8], "新模型", "gpt-4o", "", "", 0.0)
+        p = LLMProfile(str(uuid.uuid4())[:8], "新模型", "gpt-4o", "", "", 0.0, provider="openai")
         self.config.llm_profiles.append(p)
         self._refresh_profile_combos()
         self.llm_config_combo.setCurrentIndex(self.llm_config_combo.count() - 1)
@@ -565,7 +594,15 @@ class MainWindow(QMainWindow):
         pid = self.llm_config_combo.itemData(idx)
         for i, p in enumerate(self.config.llm_profiles):
             if p.profile_id == pid:
-                self.config.llm_profiles[i] = replace(p, name=self.llm_name_edit.text(), model=self.model_edit.text(), base_url=self.base_url_edit.text(), api_key=self.api_key_edit.text(), temperature=self.temperature_spin.value())
+                self.config.llm_profiles[i] = replace(
+                    p, 
+                    name=self.llm_name_edit.text(), 
+                    model=self.model_edit.text(), 
+                    base_url=self.base_url_edit.text(), 
+                    api_key=self.api_key_edit.text(), 
+                    temperature=self.temperature_spin.value(),
+                    provider=self.provider_combo.currentData()
+                )
                 break
         save_config(self.config)
         self._refresh_profile_combos()

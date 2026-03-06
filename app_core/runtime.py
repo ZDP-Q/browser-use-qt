@@ -17,7 +17,7 @@ os.environ.setdefault("TIMEOUT_BrowserStateRequestEvent", "180")
 os.environ.setdefault("TIMEOUT_NavigationCompleteEvent", "120")
 os.environ.setdefault("BROWSER_USE_AX_TREE_TIMEOUT", "60")
 
-from browser_use import Agent, Browser, ChatOpenAI
+from browser_use import Agent, Browser, ChatGoogle, ChatOpenAI
 from browser_use.browser.profile import BrowserProfile as BuseProfile
 
 from .models import BrowserProfile, LLMProfile, ensure_output_dir
@@ -96,6 +96,7 @@ class AgentRuntime(QThread):
                 t.cancel()
             await asyncio.gather(*self._pending_tasks.values(), return_exceptions=True)
 
+        await self._close_all_browsers()
         await asyncio.sleep(0.5)
         self.log_signal.emit("global", "INFO     [Runtime] Browser runtime stopped")
 
@@ -161,14 +162,22 @@ class AgentRuntime(QThread):
         file_system_root = self._session_output_root(req.session_id)
         available_file_paths = self._collect_available_file_paths(file_system_root)
 
-        llm = ChatOpenAI(
-            model=req.llm_profile.model,
-            base_url=req.llm_profile.base_url,
-            api_key=req.llm_profile.api_key,
-            temperature=req.llm_profile.temperature,
-            remove_min_items_from_schema=True,
-            remove_defaults_from_schema=True,
-        )
+        # LLM Factory: Support multiple providers
+        if req.llm_profile.provider == "google":
+            llm = ChatGoogle(
+                model=req.llm_profile.model,
+                api_key=req.llm_profile.api_key,
+                temperature=req.llm_profile.temperature,
+            )
+        else:
+            llm = ChatOpenAI(
+                model=req.llm_profile.model,
+                base_url=req.llm_profile.base_url,
+                api_key=req.llm_profile.api_key,
+                temperature=req.llm_profile.temperature,
+                remove_min_items_from_schema=True,
+                remove_defaults_from_schema=True,
+            )
 
         ui_log_handler = self._create_browser_log_handler(req.session_id)
         root_logger = logging.getLogger()
@@ -231,13 +240,10 @@ class AgentRuntime(QThread):
 
     @staticmethod
     def _collect_available_file_paths(file_system_root: Path) -> list[str]:
-        # Keep both shared uploads and session-specific uploads available.
         shared_uploads_dir = ensure_output_dir("outputs") / "uploads"
         shared_uploads_dir.mkdir(parents=True, exist_ok=True)
-
         session_uploads_dir = file_system_root / "uploads"
         session_uploads_dir.mkdir(parents=True, exist_ok=True)
-
         files: set[str] = set()
         for root_dir in (shared_uploads_dir, session_uploads_dir):
             files.update(str(f.resolve()) for f in root_dir.rglob("*") if f.is_file())
@@ -271,6 +277,17 @@ class AgentRuntime(QThread):
         handler = UILogHandler(self.log_signal.emit)
         handler.addFilter(_BrowserUseFilter())
         return handler
+
+    async def _close_all_browsers(self) -> None:
+        for key, browser in list(self._browsers.items()):
+            stop_fn = getattr(browser, "stop", None)
+            if callable(stop_fn):
+                try:
+                    res = stop_fn()
+                    if inspect.isawaitable(res): await res
+                except Exception: pass
+            self._browsers.pop(key, None)
+
 
 class _BrowserUseFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
